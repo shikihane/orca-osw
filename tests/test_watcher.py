@@ -2786,6 +2786,19 @@ def test_foreign_done_accepts_the_prompt_the_pane_was_launched_with():
     )
 
 
+def test_foreign_done_yields_to_the_record_own_session():
+    """A prompt typed into our own session is not a nested agent.
+
+    Regression: a correction pasted into the pane mid-turn changed the ps
+    prompt, no run of it matched what we sent, and the done was ignored
+    until the hard timeout — no report, no completion line.
+    """
+    correction = "CORRECTION from coordinator: patch existing code, do NOT rewrite"
+    sent = "Develop a new Tabby plugin in the NEW folder"
+    assert _foreign_done({"prompt": correction}, sent)
+    assert not _foreign_done({"prompt": correction}, sent, "", True)
+
+
 def test_prompt_truncated_at_helper_rules():
     sent = "".join(f"[{i:04d}]" for i in range(0, 2400, 6))
     # ps keeps the first 200 chars of what the agent received
@@ -2901,6 +2914,79 @@ async def test_foreign_done_never_completes_the_turn(tmp_path):
          patch("osw.watcher.POLL_SECS", 0):
         result = await watcher._wait_turn_done(
             time.time() * 1000, sent_text="实现加固批次：按设计文档施工",
+        )
+
+    assert result == "timeout"
+    events = (state.logs_dir(tmp_path) / "events.jsonl").read_text(
+        encoding="utf-8")
+    assert '"event": "foreign_done_ignored"' in events
+    assert '"event": "task_done_observed"' not in events
+
+
+@pytest.mark.anyio
+async def test_done_from_our_own_session_completes(tmp_path):
+    """A correction prompt in our own session must not park the turn."""
+    state.init_state_dir(tmp_path)
+    state.write_agent(tmp_path, {
+        "agent_id": "agent_001",
+        "terminal": "term-a",
+        "prompt": "Develop the plugin",
+        "session_id": "s-ours",
+        "state": "assigned",
+    })
+    watcher = Watcher(tmp_path, "agent_001")
+    watcher.pane = "tab-a:leaf-b"
+    watcher.deadline = time.monotonic() + 0.2
+
+    entry = _ps_result("tab-a:leaf-b", "done", int(time.time() * 1000))
+    entry[0]["agents"][0]["prompt"] = (
+        "CORRECTION from coordinator: patch existing code, do NOT rewrite")
+    show = AsyncMock(return_value={"result": {"terminal": {
+        "lastOutputAt": int(time.time() * 1000) - 10_000,
+    }}})
+
+    with patch("osw.watcher.terminal_show", show), \
+         patch("osw.watcher.worktree_ps", AsyncMock(return_value=entry)), \
+         patch("osw.watcher.session_for_pane", return_value="s-ours"), \
+         patch("osw.watcher.POLL_SECS", 0):
+        result = await watcher._wait_turn_done(
+            time.time() * 1000, sent_text="Develop the plugin",
+        )
+
+    assert result == "ps_done"
+    events = (state.logs_dir(tmp_path) / "events.jsonl").read_text(
+        encoding="utf-8")
+    assert '"event": "task_done_observed"' in events
+    assert '"event": "foreign_done_ignored"' not in events
+
+
+@pytest.mark.anyio
+async def test_nested_session_done_stays_foreign(tmp_path):
+    """Identity still wins: another session's prompt mismatch is ignored."""
+    state.init_state_dir(tmp_path)
+    state.write_agent(tmp_path, {
+        "agent_id": "agent_001",
+        "terminal": "term-a",
+        "prompt": "Develop the plugin",
+        "session_id": "s-ours",
+        "state": "assigned",
+    })
+    watcher = Watcher(tmp_path, "agent_001")
+    watcher.pane = "tab-a:leaf-b"
+    watcher.deadline = time.monotonic() + 0.05
+
+    entry = _ps_result("tab-a:leaf-b", "done", int(time.time() * 1000))
+    entry[0]["agents"][0]["prompt"] = "Reply with exactly one word: OK"
+    show = AsyncMock(return_value={"result": {"terminal": {
+        "lastOutputAt": int(time.time() * 1000) - 10_000,
+    }}})
+
+    with patch("osw.watcher.terminal_show", show), \
+         patch("osw.watcher.worktree_ps", AsyncMock(return_value=entry)), \
+         patch("osw.watcher.session_for_pane", return_value="s-nested"), \
+         patch("osw.watcher.POLL_SECS", 0):
+        result = await watcher._wait_turn_done(
+            time.time() * 1000, sent_text="Develop the plugin",
         )
 
     assert result == "timeout"

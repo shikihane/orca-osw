@@ -433,7 +433,10 @@ def _shares_run(a: str, b: str, width: int = 12) -> bool:
     return False
 
 
-def _foreign_done(entry: dict, sent_flat: str, also_ours: str = "") -> bool:
+def _foreign_done(
+    entry: dict, sent_flat: str, also_ours: str = "",
+    same_session: bool = False,
+) -> bool:
     """Whether a fresh "done" belongs to a foreign agent session.
 
     A nested agent launched inside this pane with the pane's inherited
@@ -450,7 +453,15 @@ def _foreign_done(entry: dict, sent_flat: str, also_ours: str = "") -> bool:
     providers keep reporting the prompt the pane was launched with, so
     during the handoff turn ps still shows the task text: judging only
     the text just sent would call that done foreign and wait forever.
+
+    `same_session` says the row was reported by the provider session this
+    record owns. Then the prompt text proves nothing: a person (or a
+    supervisor) can type a correction into the pane mid-turn, and that
+    correction shares no run with what we sent while the turn is still
+    ours.
     """
+    if same_session:
+        return False
     reported = one_line(str(entry.get("prompt") or ""))
     ours = [text for text in (sent_flat, one_line(also_ours)) if text]
     if not reported or not ours or not reported.isascii():
@@ -1312,15 +1323,66 @@ class Watcher:
             self._task_tools_observed = tools
         return tools
 
+    def _pane_session(self, entry: dict | None = None) -> str:
+        """The provider session id this pane's agent currently runs, or "".
+
+        `entry` is the `worktree ps` row the caller already read for this
+        pane, so the identity fallback costs no extra Orca call. A remote
+        cache that cannot be read is named — a missing id there is a
+        transport fact, not "no session yet".
+        """
+        if not self.pane:
+            return ""
+        try:
+            session_id = session_for_pane(self.pane)
+        except Exception as exc:
+            self._event(
+                "session_lookup_failed",
+                level="WARNING",
+                message=str(exc),
+                data={"pane_key": self.pane},
+            )
+            return ""
+        if session_id:
+            return session_id
+        # pi and claude report no status to Orca's per-pane cache, so
+        # their pane has no status row at all. Their launch link does: ps
+        # names the pane's orcaSessionId (in the row the caller already
+        # read) and the identity database maps it to the provider's own
+        # session. No extra Orca call.
+        orca_session = str((entry or {}).get("orcaSessionId") or "")
+        if not orca_session:
+            return ""
+        try:
+            return linked_session(orca_session)
+        except Exception as exc:
+            self._event(
+                "session_lookup_failed",
+                level="WARNING",
+                message=str(exc),
+                data={"orca_session_id": orca_session},
+            )
+            return ""
+
+    def _owns_pane_session(self, entry: dict | None = None) -> bool:
+        """Whether the pane's provider session is the one this record owns.
+
+        A done reported by our own session is never a foreign nested
+        agent, however unlike our own text its prompt reads: someone can
+        type a correction into the pane mid-turn, and a correction shares
+        no run with what we sent. Identity is authoritative here; the
+        prompt is only the heuristic that has no identity to compare.
+        """
+        ours = str(self.agent.get("session_id") or "")
+        return bool(ours) and self._pane_session(entry) == ours
+
     async def _record_session(self, entry: dict | None = None) -> None:
         """Record the pane's provider session id from an observation.
 
         `entry` is the `worktree ps` row the caller already read for this
         pane, so the identity fallback costs no extra Orca call. Best
         effort: no observation, an empty answer, or any failure leaves
-        the record (and the turn) exactly as it was. A remote cache that
-        cannot be read is named — a missing id there is a transport
-        fact, not "no session yet".
+        the record (and the turn) exactly as it was.
         """
         if not self.pane:
             return
@@ -1341,34 +1403,7 @@ class Watcher:
             if session_id:
                 self._update(session_id=session_id)
             return
-        try:
-            session_id = session_for_pane(self.pane)
-        except Exception as exc:
-            self._event(
-                "session_lookup_failed",
-                level="WARNING",
-                message=str(exc),
-                data={"pane_key": self.pane},
-            )
-            return
-        if not session_id:
-            # pi and claude report no status to Orca's per-pane cache, so
-            # their pane has no status row at all. Their launch link
-            # does: ps names the pane's orcaSessionId (in the row the
-            # caller already read) and the identity database maps it to
-            # the provider's own session. No extra Orca call.
-            orca_session = str((entry or {}).get("orcaSessionId") or "")
-            if orca_session:
-                try:
-                    session_id = linked_session(orca_session)
-                except Exception as exc:
-                    self._event(
-                        "session_lookup_failed",
-                        level="WARNING",
-                        message=str(exc),
-                        data={"orca_session_id": orca_session},
-                    )
-                    return
+        session_id = self._pane_session(entry)
         if session_id:
             self._update(session_id=session_id)
 
@@ -3275,7 +3310,9 @@ class Watcher:
                     # reporting under this pane must not end our turn,
                     # the done must persist across two polls, and the
                     # pane's output must have gone quiet first.
-                    if _foreign_done(entry, sent_flat, also_ours):
+                    if _foreign_done(
+                            entry, sent_flat, also_ours,
+                            self._owns_pane_session(entry)):
                         if pending_done_started != state_started:
                             pending_done_started = state_started
                             self._event(
