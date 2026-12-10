@@ -2007,8 +2007,9 @@ def super_cmd(
     dry_run: bool = typer.Option(False, "--dry-run", help="Print the argv lists without executing anything"),
 ) -> None:
     """Dispatch many tasks in parallel, one supervised agent each."""
+    root = resolve_project_root()
     code = fanout_mod.run(
-        root=resolve_project_root(),
+        root=root,
         provider=provider,
         model=model,
         thinking=thinking,
@@ -2021,6 +2022,7 @@ def super_cmd(
         no_notify=no_notify,
         json_output=json_output,
         dry_run=dry_run,
+        detect_caller=lambda: _maybe_detect_caller(None, root),
     )
     raise typer.Exit(code)
 

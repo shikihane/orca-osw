@@ -6586,6 +6586,31 @@ def _mailbox_lock(
     return path
 
 
+def _batch_ticket(
+    tmp_path,
+    ticket_id: str = "tkt_001",
+    *,
+    origin_id: str = "terminal:term_boss",
+    sealed: bool = True,
+) -> None:
+    """A fan-out batch Ticket in the Mailbox store, as `super` leaves it."""
+    from osw.mailbox.paths import db_path
+    from osw.mailbox.store import Store
+
+    store = Store(db_path(tmp_path))
+    try:
+        store.create_ticket(
+            origin={"role": "human", "id": origin_id, "text": "super: 1 tasks"},
+            mandate={},
+            ticket_id=ticket_id,
+        )
+        store.update_ticket(ticket_id, stage="working")
+        if sealed:
+            store.kv_set(f"batch:sealed:{ticket_id}", "1")
+    finally:
+        store.close()
+
+
 def _dead_pid() -> int:
     """A pid that has certainly exited, without patching the probe."""
     import subprocess
@@ -6601,6 +6626,7 @@ async def test_live_mailbox_lock_suppresses_direct_completion_line(
     tmp_path, spool_writes,
 ):
     _spool_agent(tmp_path, ticket_id="tkt_001")
+    _batch_ticket(tmp_path)
     _mailbox_lock(tmp_path, os.getpid())
     watcher = Watcher(tmp_path, "agent_001")
     notify = AsyncMock(return_value=None)
@@ -6629,6 +6655,64 @@ async def test_live_mailbox_lock_suppresses_direct_completion_line(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("origin_id", ["", "local:4242"])
+async def test_batch_without_a_reachable_origin_notifies_completion(
+    tmp_path, spool_writes, origin_id,
+):
+    """A batch nobody can be told about concludes nowhere: keep the line.
+
+    `super` without a resolvable caller opens its Ticket with an empty
+    origin; the daemon never concludes it, so suppressing here would leave
+    the caller with no notification at all.
+    """
+    _spool_agent(tmp_path, ticket_id="tkt_001")
+    _batch_ticket(tmp_path, origin_id=origin_id)
+    _mailbox_lock(tmp_path, os.getpid())
+    watcher = Watcher(tmp_path, "agent_001")
+    notify = AsyncMock(return_value=None)
+
+    with patch.object(Watcher, "_notify", notify):
+        await watcher._finalize("done", "ps_done")
+
+    assert [env["kind"] for env in spool_writes] == ["report"]
+    notify.assert_awaited_once()
+    assert "completion_notify_suppressed" not in _event_names(tmp_path)
+
+
+@pytest.mark.anyio
+async def test_unsealed_batch_notifies_completion(tmp_path, spool_writes):
+    """Only a sealed batch is concluded by the daemon."""
+    _spool_agent(tmp_path, ticket_id="tkt_001")
+    _batch_ticket(tmp_path, sealed=False)
+    _mailbox_lock(tmp_path, os.getpid())
+    watcher = Watcher(tmp_path, "agent_001")
+    notify = AsyncMock(return_value=None)
+
+    with patch.object(Watcher, "_notify", notify):
+        await watcher._finalize("done", "ps_done")
+
+    notify.assert_awaited_once()
+    assert "completion_notify_suppressed" not in _event_names(tmp_path)
+
+
+@pytest.mark.anyio
+async def test_ticket_missing_from_the_store_notifies_completion(
+    tmp_path, spool_writes,
+):
+    """A Ticket id the Mailbox does not know cannot be concluded."""
+    _spool_agent(tmp_path, ticket_id="tkt_001")
+    _mailbox_lock(tmp_path, os.getpid())
+    watcher = Watcher(tmp_path, "agent_001")
+    notify = AsyncMock(return_value=None)
+
+    with patch.object(Watcher, "_notify", notify):
+        await watcher._finalize("done", "ps_done")
+
+    notify.assert_awaited_once()
+    assert "completion_notify_suppressed" not in _event_names(tmp_path)
+
+
+@pytest.mark.anyio
 async def test_live_mailbox_without_ticket_notifies_completion(
     tmp_path, spool_writes,
 ):
@@ -6654,6 +6738,7 @@ async def test_stale_mailbox_heartbeat_notifies_completion(
     from osw.mailbox.paths import status_path
 
     _spool_agent(tmp_path, ticket_id="tkt_001")
+    _batch_ticket(tmp_path)
     _mailbox_lock(tmp_path, os.getpid())
     stale = time.time() - 700
     os.utime(status_path(tmp_path), (stale, stale))
@@ -6670,6 +6755,7 @@ async def test_stale_mailbox_heartbeat_notifies_completion(
 async def test_reused_pid_lock_notifies_completion(tmp_path, spool_writes):
     """A lock written before the holder started belongs to a dead daemon."""
     _spool_agent(tmp_path, ticket_id="tkt_001")
+    _batch_ticket(tmp_path)
     _mailbox_lock(tmp_path, os.getpid(), started_at="2026-01-01T00:00:00+00:00")
     watcher = Watcher(tmp_path, "agent_001")
     notify = AsyncMock(return_value=None)
@@ -6686,6 +6772,7 @@ async def test_status_pid_mismatch_notifies_completion(
 ):
     """status.json naming another pid is not this daemon."""
     _spool_agent(tmp_path, ticket_id="tkt_001")
+    _batch_ticket(tmp_path)
     _mailbox_lock(tmp_path, os.getpid(), status_pid=os.getpid() + 1)
     watcher = Watcher(tmp_path, "agent_001")
     notify = AsyncMock(return_value=None)
@@ -6702,6 +6789,7 @@ async def test_spool_failure_keeps_direct_completion_line(
 ):
     """A report that never reached the spool cannot be concluded."""
     _spool_agent(tmp_path, ticket_id="tkt_001")
+    _batch_ticket(tmp_path)
     _mailbox_lock(tmp_path, os.getpid())
     watcher = Watcher(tmp_path, "agent_001")
     notify = AsyncMock(return_value=None)

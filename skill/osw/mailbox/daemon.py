@@ -738,6 +738,8 @@ def _conclude_batches(root: Path, store: Store, now: float) -> None:
     one ``batch-finished`` line into the origin's conversation and stops: the
     ``batch:concluded`` marker makes a later tick a no-op, and the store
     settles the batch's queued messages so the doorbell cannot ring again.
+    A finished batch whose origin names no reachable conversation is closed
+    without a line instead (:func:`_close_undeliverable_batch`).
     """
     try:
         tickets = store.tickets()
@@ -778,6 +780,9 @@ def _conclude_batches(root: Path, store: Store, now: float) -> None:
             )
             continue
         counts = _batch_counts(store, ticket_id)
+        if not dispatcher.batch_conclusion_target(ticket)[0]:
+            _close_undeliverable_batch(root, store, ticket_id, counts)
+            continue
         line = BATCH_FINISHED_LINE.format(ticket_id=ticket_id, **counts)
         try:
             concluded = dispatcher.conclude_batch(store, ticket_id, line)
@@ -797,6 +802,37 @@ def _conclude_batches(root: Path, store: Store, now: float) -> None:
                 message="sealed batch concluded",
                 data={"ticket": ticket_id, **counts},
             )
+
+
+def _close_undeliverable_batch(
+    root: Path, store: Store, ticket_id: str, counts: dict
+) -> None:
+    """Close a finished batch whose origin names no reachable conversation.
+
+    There is nowhere to put a ``batch-finished`` line, and each worker's
+    watcher kept its own completion line for exactly this case, so the
+    Ticket is closed without one. The event is the only trace of the batch
+    as a whole, hence a WARNING and not a silent close.
+    """
+    try:
+        store.close_ticket(ticket_id, reason="no reachable origin")
+    except Exception as exc:
+        _event(
+            root,
+            "batch_conclude_failed",
+            level="ERROR",
+            message=str(exc),
+            data={"ticket": ticket_id},
+        )
+        return
+    _event(
+        root,
+        "batch_conclusion_undeliverable",
+        level="WARNING",
+        message="batch origin names no reachable conversation; closed"
+        " without a batch-finished line",
+        data={"ticket": ticket_id, **counts},
+    )
 
 
 def _batch_flag(store: Store, key: str) -> bool:

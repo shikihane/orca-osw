@@ -20,9 +20,9 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import anyio
 
@@ -503,12 +503,41 @@ def batch_caller(jobs: Sequence[Job]) -> str:
     return next(iter(handles)) if len(handles) == 1 else ""
 
 
+def with_detected_caller(
+    jobs: Sequence[Job], detect: Callable[[], str | None],
+) -> list[Job]:
+    """Give every job that names no caller the one this command resolves.
+
+    Each `new` would resolve the same caller for itself, but the batch
+    Ticket is opened here, before any of them runs: without the caller its
+    origin names no conversation and the batch can never be concluded. One
+    resolution up front also means every job agrees. An explicit caller is
+    never replaced, and a caller that cannot be resolved leaves the jobs as
+    they were, for `new` to resolve or reject.
+    """
+    if all(job.caller_terminal for job in jobs):
+        return list(jobs)
+    try:
+        caller = str(detect() or "").strip()
+    except Exception:  # best effort: each `new` still resolves its own
+        caller = ""
+    if not caller:
+        return list(jobs)
+    return [
+        job if job.caller_terminal else replace(job, caller_terminal=caller)
+        for job in jobs
+    ]
+
+
 def batch_origin(jobs: Sequence[Job], pane_key: str = "") -> dict:
     """The Ticket origin a human fan-out of `jobs` stands for."""
+    from osw.mailbox.delivery import conversation_address
+
     handle = batch_caller(jobs)
     origin = {
         "role": "human",
-        "id": f"terminal:{handle}" if handle else "",
+        # A chat session's `orca_session_id:<id>` is a `session:` address.
+        "id": conversation_address(handle) if handle else "",
         "text": f"super: {len(jobs)} tasks",
     }
     if pane_key:
@@ -786,8 +815,13 @@ def run(
     no_notify: bool = False,
     json_output: bool = False,
     dry_run: bool = False,
+    detect_caller: Callable[[], str | None] | None = None,
 ) -> int:
-    """Dispatch the fan-out; returns the process exit code."""
+    """Dispatch the fan-out; returns the process exit code.
+
+    `detect_caller` resolves this command's own caller for the jobs that
+    name none; it is never called for a dry run.
+    """
     try:
         plan_data = load_plan(plan) if plan else None
         jobs, limit = build_jobs(
@@ -808,6 +842,8 @@ def run(
         print_dry_run(jobs, mailbox=mailbox, no_notify=no_notify,
                       json_output=json_output)
         return 0
+    if detect_caller is not None:
+        jobs = with_detected_caller(jobs, detect_caller)
     try:
         return anyio.run(functools.partial(
             _execute,

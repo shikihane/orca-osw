@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from osw import log
+from osw.mailbox.delivery import is_deliverable
 from osw.mailbox.errors import MailboxError
 from osw.mailbox.store import new_ticket_id
 from osw.mandate import (
@@ -412,21 +413,48 @@ def batch_ready(store, ticket_id: str) -> bool:
     )
 
 
+def batch_conclusion_target(ticket: dict | None) -> tuple[str, str]:
+    """``(conversation, pane_key)`` a batch's conclusion is delivered to.
+
+    ``("", "")`` when the Ticket's origin names no conversation a notify can
+    reach. This is the one answer to "can this batch tell anybody": the
+    daemon concludes into it and the watcher gives up its own completion
+    line only when it is not empty.
+    """
+    origin = ticket.get("origin") if isinstance(ticket, dict) else None
+    if not isinstance(origin, dict):
+        return "", ""
+    conversation = str(origin.get("id") or "").strip()
+    if not is_deliverable(conversation):
+        return "", ""
+    return conversation, str(origin.get("pane_key") or "")
+
+
+def batch_will_conclude(store, ticket_id: str) -> bool:
+    """Whether the daemon will still put this batch's one line somewhere.
+
+    A sealed batch that has not concluded yet and whose origin is a
+    reachable conversation. Unknown, unsealed, already concluded or
+    addressless all mean no: nothing else will tell the caller.
+    """
+    if not store.kv_get(f"batch:sealed:{ticket_id}"):
+        return False
+    if store.kv_get(f"batch:concluded:{ticket_id}"):
+        return False
+    conversation, _ = batch_conclusion_target(store.ticket(ticket_id))
+    return bool(conversation)
+
+
 def conclude_batch(store, ticket_id: str, line: str) -> bool:
     """Emit the one conclusion line of a batch into its origin conversation.
 
     Returns ``True`` only for the call that wrote it; a repeat is ``False``.
-    A Ticket whose origin names no conversation never concludes.
+    A Ticket whose origin names no reachable conversation never concludes.
     """
     ticket = store.ticket(ticket_id)
     if ticket is None:
         raise MailboxError("unknown_ticket", ticket_id)
-    origin = ticket.get("origin")
-    conversation = ""
-    pane_key = ""
-    if isinstance(origin, dict):
-        conversation = str(origin.get("id") or "")
-        pane_key = str(origin.get("pane_key") or "")
+    conversation, pane_key = batch_conclusion_target(ticket)
     if not conversation:
         return False
     return store.conclude(

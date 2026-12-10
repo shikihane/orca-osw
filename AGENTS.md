@@ -124,13 +124,21 @@ line, at most 4 KiB, always carrying the decision id for audit.
   daemon then writes exactly one `# [osw] batch-finished ticket=...` line to
   the Ticket origin once every assignment is terminal (the reconciliation
   marks a dead or report-less worker `lost`). `--no-mailbox` dispatches
-  without a Ticket and every worker reports directly.
+  without a Ticket and every worker reports directly. The origin is the
+  caller: `super` resolves it once, exactly as `new` would
+  (`fanout.with_detected_caller`), for every task that names none, and
+  passes it on as `--caller-terminal`. A finished batch whose origin names
+  no reachable conversation gets no line: the daemon closes the Ticket and
+  records a `batch_conclusion_undeliverable` WARNING.
 - **Suppression needs a conclusion.** The watcher suppresses its direct
-  completion line only when all three hold: the record carries `ticket_id`,
-  the report reached the spool, and `daemon.is_live()` passes (live pid, a
-  lock written by that process, and a `status.json` heartbeat under 600 s).
-  Anything unknown keeps the direct line — a duplicate is preferred to
-  silence.
+  completion line only when all four hold: the record carries `ticket_id`,
+  the report reached the spool, `daemon.is_live()` passes (live pid, a
+  lock written by that process, and a `status.json` heartbeat under 600 s),
+  and `dispatcher.batch_will_conclude` says the Ticket is a sealed,
+  not-yet-concluded batch whose origin is a deliverable conversation
+  (`dispatcher.batch_conclusion_target`, the same answer the daemon
+  concludes into). A live daemon is not a conclusion: anything unknown
+  keeps the direct line — a duplicate is preferred to silence.
 - **One writer.** CLI, watchers and adapters only append envelopes to the
   spool; only the Mailbox writes the SQLite store. Delivery is at-least-once
   with idempotent application, so one worker, one answer and one stop happen

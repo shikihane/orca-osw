@@ -65,6 +65,9 @@ class Spawn:
 @pytest.fixture()
 def project(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    # `super` resolves its caller once from the environment; a test names
+    # the caller itself, so the operator's own Orca terminal never leaks in.
+    monkeypatch.setattr("osw.cli._maybe_detect_caller", lambda *a, **k: None)
     return tmp_path
 
 
@@ -583,6 +586,109 @@ def test_origin_omits_the_pane_when_the_caller_pane_is_unknown(project):
         store.close()
     assert origin["id"] == "terminal:term_boss"
     assert "pane_key" not in origin
+
+
+def test_a_detected_caller_becomes_the_origin_and_every_dispatch_carries_it(
+    project, monkeypatch,
+):
+    """No --caller-terminal: the caller `new` would detect is the batch's."""
+    detect = Mock(return_value="term_boss")
+    monkeypatch.setattr("osw.cli._maybe_detect_caller", detect)
+    spawn = Spawn(created={"a": ("code_001", "term_a"),
+                           "b": ("code_002", "term_b")})
+    with patch("osw.orca_cli.terminal_list",
+               AsyncMock(return_value=list(MATCHING_PANES))):
+        result = _run([
+            "--provider", "pi", "--task", "a", "--task", "b", "--json",
+        ], spawn, project)
+
+    assert result.exit_code == 0, _all(result)
+    detect.assert_called_once()
+    store = _read_store(project)
+    try:
+        ticket = store.tickets()[0]
+    finally:
+        store.close()
+    assert ticket["origin"]["id"] == "terminal:term_boss"
+    assert ticket["origin"]["pane_key"] == "tab-a:leaf-b"
+    for argv in spawn.dispatches():
+        assert argv[argv.index("--caller-terminal") + 1] == "term_boss"
+        assert argv[-2:] == ["--ticket", ticket["id"]]
+
+
+def test_a_detected_chat_session_is_a_session_origin(project, monkeypatch):
+    monkeypatch.setattr(
+        "osw.cli._maybe_detect_caller", lambda *a, **k: "orca_session_id:chat-1",
+    )
+    spawn = Spawn(created={"a": ("code_001", "term_a")})
+    with patch("osw.orca_cli.terminal_list", AsyncMock(return_value=[])):
+        result = _run(["--provider", "pi", "--task", "a", "--json"],
+                      spawn, project)
+
+    assert result.exit_code == 0, _all(result)
+    store = _read_store(project)
+    try:
+        origin = store.tickets()[0]["origin"]
+    finally:
+        store.close()
+    assert origin["id"] == "session:chat-1"
+    argv = spawn.dispatches()[0]
+    assert argv[argv.index("--caller-terminal") + 1] == "orca_session_id:chat-1"
+
+
+def test_an_explicit_caller_is_never_replaced_by_detection(project, monkeypatch):
+    detect = Mock(return_value="term_env")
+    monkeypatch.setattr("osw.cli._maybe_detect_caller", detect)
+    plan = project / "plan.json"
+    plan.write_text(json.dumps({
+        "provider": "pi",
+        "tasks": ["a", {"task": "b", "caller_terminal": "term_task"}],
+    }), encoding="utf-8")
+    spawn = Spawn(created={"a": ("code_001", "term_a"),
+                           "b": ("code_002", "term_b")})
+    with patch("osw.orca_cli.terminal_list", AsyncMock(return_value=[])):
+        result = _run([
+            "--plan", str(plan), "--caller-terminal", "term_flag", "--json",
+        ], spawn, project)
+
+    assert result.exit_code == 0, _all(result)
+    detect.assert_not_called()
+    callers = [
+        argv[argv.index("--caller-terminal") + 1]
+        for argv in spawn.dispatches()
+    ]
+    assert callers == ["term_flag", "term_task"]
+
+
+def test_an_undetected_caller_leaves_the_dispatches_to_resolve_it(
+    project, monkeypatch,
+):
+    def explode(*args, **kwargs):
+        raise RuntimeError("orca unreachable")
+
+    monkeypatch.setattr("osw.cli._maybe_detect_caller", explode)
+    spawn = Spawn(created={"a": ("code_001", "term_a")})
+    result = _run(["--provider", "pi", "--task", "a", "--json"],
+                  spawn, project)
+
+    assert result.exit_code == 0, _all(result)
+    assert "--caller-terminal" not in spawn.dispatches()[0]
+    store = _read_store(project)
+    try:
+        assert store.tickets()[0]["origin"]["id"] == ""
+    finally:
+        store.close()
+
+
+def test_dry_run_never_detects_the_caller(project, monkeypatch):
+    detect = Mock(return_value="term_boss")
+    monkeypatch.setattr("osw.cli._maybe_detect_caller", detect)
+    result = _run(["--provider", "pi", "--task", "a", "--dry-run", "--json"],
+                  Spawn(), project)
+
+    assert result.exit_code == 0, _all(result)
+    detect.assert_not_called()
+    assert "--caller-terminal" not in json.loads(result.output)["dispatches"][0]
 
 
 def test_a_failed_batch_ticket_still_dispatches_and_warns(project):

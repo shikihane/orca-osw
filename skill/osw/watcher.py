@@ -949,13 +949,16 @@ class Watcher:
         """True only when the Mailbox can really conclude this turn.
 
         Suppression trades a guaranteed direct line for one conclusion per
-        Ticket, so it needs all three: the record carries a Ticket id, this
-        turn's report reached the spool, and the daemon is live in the
-        strict sense (pid, lock written by that process, fresh heartbeat).
-        Anything unknown keeps the direct line — a duplicate is preferred
-        to silence.
+        Ticket, so it needs all four: the record carries a Ticket id, this
+        turn's report reached the spool, the daemon is live in the strict
+        sense (pid, lock written by that process, fresh heartbeat), and the
+        Ticket is a sealed batch whose origin is a conversation the
+        conclusion can reach — a live daemon with nobody to tell concludes
+        nothing. Anything unknown keeps the direct line — a duplicate is
+        preferred to silence.
         """
-        if not str(self.agent.get("ticket_id") or "").strip():
+        ticket_id = str(self.agent.get("ticket_id") or "").strip()
+        if not ticket_id:
             return False
         if not spooled:
             return False
@@ -964,8 +967,33 @@ class Watcher:
         except Exception:  # mailbox absent or broken: direct mode
             return False
         try:
-            return bool(is_live(self.root))
+            if not is_live(self.root):
+                return False
         except Exception:  # an unreadable lock is direct mode too
+            return False
+        return self._batch_will_conclude(ticket_id)
+
+    def _batch_will_conclude(self, ticket_id: str) -> bool:
+        """Whether the Mailbox store says this Ticket still gets its line.
+
+        Read from the store the daemon concludes from, so both sides answer
+        the same question; an unreadable store is "no".
+        """
+        try:
+            from osw import dispatcher
+            from osw.mailbox.paths import db_path
+            from osw.mailbox.store import Store
+
+            store = Store(db_path(self.root))
+            try:
+                return bool(dispatcher.batch_will_conclude(store, ticket_id))
+            finally:
+                store.close()
+        except Exception as exc:
+            log.warning(
+                "watcher(%s): batch conclusion check failed: %s",
+                self.agent_id, exc,
+            )
             return False
 
     def _discard_stale_stop_request(self) -> None:

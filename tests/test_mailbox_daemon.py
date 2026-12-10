@@ -790,11 +790,12 @@ def _sealed_batch(
     *,
     ticket_id: str = "batch_001",
     sealed: bool = True,
+    origin_id: str = "terminal:term_h",
 ) -> str:
     store.create_ticket(
         origin={
             "role": "human",
-            "id": "terminal:term_h",
+            "id": origin_id,
             "text": "fan out",
         },
         mandate=_mandate(),
@@ -873,6 +874,39 @@ def test_a_dead_worker_is_marked_lost_and_the_batch_still_concludes(tmp_path):
             ' run="osw mailbox trace batch_001"'
         ]
         assert store.ticket(ticket_id)["stage"] == "done"
+    finally:
+        store.close()
+
+
+def test_a_finished_batch_without_a_reachable_origin_is_closed_once(tmp_path):
+    """No conversation to conclude into: close the Ticket and say so.
+
+    Its workers reported directly (the watcher keeps its own line for such a
+    batch), so the Ticket must not stay ``working`` and be rescanned forever.
+    """
+    root = tmp_path
+    store = _store(root)
+    try:
+        ticket_id = _sealed_batch(store, origin_id="")
+        _finish(store, ticket_id, "code_001")
+        _finish(store, ticket_id, "code_002")
+        _queue_report(store, ticket_id, "code_001", "ready")
+        _queue_report(store, ticket_id, "code_002", "ready")
+
+        _tick(root, store, now=1000.0)
+        _tick(root, store, now=1001.0)
+
+        assert _pending_lines(store) == []
+        assert store.ticket(ticket_id)["stage"] == "done"
+        skipped = [
+            event for event in read_events(state.logs_dir(root))
+            if event["event"] == "batch_conclusion_undeliverable"
+        ]
+        assert len(skipped) == 1
+        assert skipped[0]["level"] == "WARNING"
+        assert skipped[0]["data"] == {
+            "ticket": "batch_001", "ready": 2, "failed": 0, "lost": 0,
+        }
     finally:
         store.close()
 

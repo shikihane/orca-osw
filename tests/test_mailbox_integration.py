@@ -1312,3 +1312,41 @@ def test_conclude_batch_without_an_origin_id_is_a_no_op(root, store):
     assert store.outbox_pending() == []
     assert store.kv_get(f"batch:concluded:{ticket_id}") is None
     assert store.ticket(ticket_id)["stage"] == "open"
+
+
+def _batch(root, store, origin: dict) -> str:
+    return dispatcher.open_batch(store, root=root, origin=origin, tasks=1)
+
+
+def test_batch_will_conclude_needs_a_seal_and_a_reachable_origin(root, store):
+    ticket_id = _batch(
+        root, store, {"role": "human", "id": "terminal:term_h", "text": "go"},
+    )
+    assert dispatcher.batch_will_conclude(store, ticket_id) is False  # unsealed
+
+    dispatcher.seal_batch(store, ticket_id)
+    assert dispatcher.batch_will_conclude(store, ticket_id) is True
+
+    # Once concluded, a late turn on this Ticket gets no second line.
+    assert dispatcher.conclude_batch(store, ticket_id, "# [osw] batch done") is True
+    assert dispatcher.batch_will_conclude(store, ticket_id) is False
+
+
+@pytest.mark.parametrize("origin", [
+    {"role": "human", "id": "", "text": "super: 3 tasks"},
+    {"role": "human", "text": "no conversation behind this"},
+    {"role": "human", "id": "local:4242", "text": "a headless sender"},
+])
+def test_batch_will_conclude_is_false_without_a_reachable_origin(
+    root, store, origin,
+):
+    ticket_id = _batch(root, store, origin)
+    dispatcher.seal_batch(store, ticket_id)
+
+    assert dispatcher.batch_will_conclude(store, ticket_id) is False
+    assert dispatcher.conclude_batch(store, ticket_id, "# [osw] batch done") is False
+    assert store.outbox_pending() == []
+
+
+def test_batch_will_conclude_is_false_for_an_unknown_ticket(store):
+    assert dispatcher.batch_will_conclude(store, "batch_missing") is False

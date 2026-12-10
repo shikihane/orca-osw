@@ -257,8 +257,12 @@ python <skill-dir>/osw.py super --plan plan.json --json
   dispatch carries `--ticket <id>`, every worker is an assignment, and once
   the batch is sealed and every assignment is terminal the daemon writes one
   `# [osw] batch-finished ticket=...` line to the caller instead of one line
-  per worker. If the Ticket cannot be opened the dispatch still runs and falls
-  back to direct lines (a `batch_ticket_failed` WARNING is recorded).
+  per worker. The caller is resolved once for the whole fan-out, the same
+  way `new` resolves it, so `--caller-terminal` is only needed to override
+  it. If the Ticket cannot be opened, or no caller can be resolved for the
+  batch as a whole, the dispatch still runs and each worker reports with its
+  own direct line (a `batch_ticket_failed` WARNING is recorded for the
+  former).
   `--no-mailbox` skips the Ticket entirely and each worker reports directly.
 - `--json` reports `{mailbox, requested, started, agents, errors}`; `--dry-run`
   prints the argv lists without executing them, so the resolved provider, model
